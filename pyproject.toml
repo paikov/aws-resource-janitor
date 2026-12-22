@@ -1,0 +1,13 @@
+[project]
+name = "aws-resource-janitor"
+version = "0.1.0"
+description = "Scheduled AWS Lambda that finds and cleans up unused resources"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[tool.ruff]
+line-length = 100
