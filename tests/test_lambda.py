@@ -1,0 +1,601 @@
+import json
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
+from urllib.error import HTTPError
+
+import boto3
+import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError
+from moto import mock_aws
+
+import lambda_function
+from conftest import AMI, AVAILABILITY_ZONE, REGION
+
+
+def make_finding(resource_id, age_days=60, tags=None):
+    if tags is None:
+        tags = {}
+    return lambda_function.make_finding("ebs_volume", resource_id, REGION, "test", age_days, tags)
+
+
+def test_keep_tag_protects():
+    findings = [make_finding("a", tags={"janitor:keep": "true"})]
+    lambda_function.decide(findings)
+    assert findings[0]["verdict"] == "protected"
+
+
+def test_dry_run_keeps_findings(monkeypatch):
+    monkeypatch.setattr(lambda_function, "DRY_RUN", True)
+    findings = [make_finding("a")]
+    lambda_function.decide(findings)
+
+    deleted, errors = lambda_function.delete_eligible(findings)
+
+    assert deleted == 0
+    assert errors == 0
+    assert findings[0]["verdict"] == "report"
+
+
+def test_invalid_dry_run_value_stays_enabled():
+    assert lambda_function.dry_run_enabled("false") is False
+    assert lambda_function.dry_run_enabled(" FALSE ") is False
+    assert lambda_function.dry_run_enabled("fasle") is True
+    assert lambda_function.dry_run_enabled("") is True
+
+
+@mock_aws
+def test_delete_limit_is_applied(monkeypatch):
+    monkeypatch.setattr(lambda_function, "DRY_RUN", False)
+    monkeypatch.setattr(lambda_function, "MAX_DELETIONS", 1)
+    ec2 = boto3.client("ec2")
+    first = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=10)["VolumeId"]
+    second = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=10)["VolumeId"]
+    findings = [
+        make_finding(first, age_days=60),
+        make_finding(second, age_days=50),
+    ]
+
+    deleted, errors = lambda_function.delete_eligible(findings)
+
+    assert deleted == 1
+    assert errors == 0
+    remaining = {volume["VolumeId"] for volume in ec2.describe_volumes()["Volumes"]}
+    assert len(remaining) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "DeleteVolume"),
+        EndpointConnectionError(endpoint_url="https://ec2.example.invalid"),
+    ],
+)
+def test_delete_failure_is_reported_and_other_findings_continue(monkeypatch, error):
+    monkeypatch.setattr(lambda_function, "DRY_RUN", False)
+    monkeypatch.setattr(lambda_function, "MAX_DELETIONS", 10)
+    findings = [make_finding("first"), make_finding("second")]
+
+    def delete(finding, region):
+        if finding["id"] == "first":
+            raise error
+
+    monkeypatch.setattr(lambda_function, "delete_finding", delete)
+
+    assert lambda_function.delete_eligible(findings) == (1, 1)
+    assert findings[0]["verdict"] == "error"
+    assert findings[0]["reason"] == str(error)
+    assert findings[1]["verdict"] == "deleted"
+
+
+def test_unexpected_delete_error_is_not_hidden(monkeypatch):
+    monkeypatch.setattr(lambda_function, "DRY_RUN", False)
+    monkeypatch.setattr(lambda_function, "MAX_DELETIONS", 10)
+
+    def delete(finding, region):
+        raise ValueError("unexpected failure")
+
+    monkeypatch.setattr(lambda_function, "delete_finding", delete)
+
+    with pytest.raises(ValueError, match="unexpected failure"):
+        lambda_function.delete_eligible([make_finding("first")])
+
+
+@mock_aws
+def test_protected_volume_is_not_deleted(monkeypatch):
+    monkeypatch.setattr(lambda_function, "DRY_RUN", False)
+    ec2 = boto3.client("ec2")
+    volume = ec2.create_volume(
+        AvailabilityZone=AVAILABILITY_ZONE,
+        Size=10,
+        TagSpecifications=[
+            {"ResourceType": "volume", "Tags": [{"Key": "janitor:keep", "Value": "true"}]}
+        ],
+    )
+    finding = make_finding(volume["VolumeId"], age_days=60, tags={"janitor:keep": "true"})
+    lambda_function.decide([finding])
+
+    deleted, errors = lambda_function.delete_eligible([finding])
+
+    assert deleted == 0
+    assert errors == 0
+    assert finding["verdict"] == "protected"
+
+
+def test_allowlist_exact_id(monkeypatch):
+    monkeypatch.setattr(lambda_function, "ALLOWLIST_IDS", ["vol-exact"])
+    findings = [make_finding("vol-exact"), make_finding("vol-other")]
+    lambda_function.decide(findings)
+    verdicts = {}
+    for finding in findings:
+        verdicts[finding["id"]] = finding["verdict"]
+    assert verdicts == {"vol-exact": "protected", "vol-other": "report"}
+
+
+def test_allowlist_trailing_star(monkeypatch):
+    monkeypatch.setattr(lambda_function, "ALLOWLIST_IDS", ["vol-keep-*"])
+    findings = [make_finding("vol-keep-1")]
+    lambda_function.decide(findings)
+    assert findings[0]["verdict"] == "protected"
+
+
+def test_new_resource_is_too_new(monkeypatch):
+    monkeypatch.setattr(lambda_function, "MIN_AGE_DAYS", 14)
+    findings = [make_finding("new", age_days=3)]
+    lambda_function.decide(findings)
+    assert findings[0]["verdict"] == "too_new"
+
+
+def test_unknown_age_is_reported():
+    findings = [make_finding("ip", age_days=None)]
+    lambda_function.decide(findings)
+    assert findings[0]["verdict"] == "report"
+
+
+def test_oldest_comes_first():
+    findings = [make_finding("a", age_days=20), make_finding("b", age_days=500)]
+    lambda_function.decide(findings)
+    assert findings[0]["id"] == "b"
+
+
+@mock_aws
+def test_unattached_volume_is_found():
+    ec2 = boto3.client("ec2")
+    volume = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=10)
+
+    found = lambda_function.find_volumes(REGION)
+
+    assert len(found) == 1
+    assert found[0]["id"] == volume["VolumeId"]
+
+
+@mock_aws
+def test_attached_volume_is_not_found():
+    ec2 = boto3.client("ec2")
+    volume = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=10)
+    instance = ec2.run_instances(ImageId=AMI, MinCount=1, MaxCount=1)["Instances"][0]
+    ec2.attach_volume(
+        VolumeId=volume["VolumeId"], InstanceId=instance["InstanceId"], Device="/dev/sdf"
+    )
+
+    assert lambda_function.find_volumes(REGION) == []
+
+
+@mock_aws
+def test_snapshot_of_deleted_volume_is_found(monkeypatch):
+    monkeypatch.setattr(lambda_function, "SNAPSHOT_MAX_AGE_DAYS", 0)
+    ec2 = boto3.client("ec2")
+    volume = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=5)
+    snapshot = ec2.create_snapshot(VolumeId=volume["VolumeId"])
+    ec2.delete_volume(VolumeId=volume["VolumeId"])
+
+    found_ids = []
+    for finding in lambda_function.find_snapshots(REGION):
+        found_ids.append(finding["id"])
+
+    assert snapshot["SnapshotId"] in found_ids
+
+
+@mock_aws
+def test_snapshot_of_existing_volume_is_not_found(monkeypatch):
+    monkeypatch.setattr(lambda_function, "SNAPSHOT_MAX_AGE_DAYS", 0)
+    ec2 = boto3.client("ec2")
+    volume = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=5)
+    snapshot = ec2.create_snapshot(VolumeId=volume["VolumeId"])
+
+    found_ids = []
+    for finding in lambda_function.find_snapshots(REGION):
+        found_ids.append(finding["id"])
+
+    assert snapshot["SnapshotId"] not in found_ids
+
+
+def test_snapshot_scanner_checks_every_ami_page(monkeypatch):
+    monkeypatch.setattr(lambda_function, "SNAPSHOT_MAX_AGE_DAYS", 0)
+    snapshot_id = "snap-used-by-later-page-ami"
+
+    class Paginator:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def paginate(self, **kwargs):
+            return self.pages
+
+    class Ec2Client:
+        def get_paginator(self, operation):
+            pages = {
+                "describe_volumes": [{"Volumes": []}],
+                # The snapshot is used on the second page and must be kept.
+                "describe_images": [
+                    {"Images": []},
+                    {"Images": [{"BlockDeviceMappings": [{"Ebs": {"SnapshotId": snapshot_id}}]}]},
+                ],
+                "describe_snapshots": [
+                    {
+                        "Snapshots": [
+                            {
+                                "SnapshotId": snapshot_id,
+                                "VolumeId": "vol-deleted",
+                                "StartTime": datetime.now(UTC),
+                                "VolumeSize": 5,
+                            }
+                        ]
+                    }
+                ],
+            }
+            return Paginator(pages[operation])
+
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: Ec2Client())
+
+    assert lambda_function.find_snapshots(REGION) == []
+
+
+def test_rds_snapshot_scanner_only_finds_old_orphaned_manual_snapshots(monkeypatch):
+    now = datetime.now(UTC)
+    monkeypatch.setattr(lambda_function, "SNAPSHOT_MAX_AGE_DAYS", 30)
+    client = MagicMock()
+    database_pages = [{"DBInstances": []}, {"DBInstances": [{"DBInstanceIdentifier": "active"}]}]
+    snapshot_pages = [
+        {
+            "DBSnapshots": [
+                {
+                    "DBSnapshotIdentifier": "old-orphan",
+                    "DBInstanceIdentifier": "deleted",
+                    "SnapshotCreateTime": now - timedelta(days=60),
+                    "AllocatedStorage": 20,
+                    "TagList": [{"Key": "janitor:keep", "Value": "true"}],
+                },
+                {
+                    "DBSnapshotIdentifier": "recent-orphan",
+                    "DBInstanceIdentifier": "deleted",
+                    "SnapshotCreateTime": now - timedelta(days=5),
+                },
+            ]
+        },
+        {
+            "DBSnapshots": [
+                {
+                    "DBSnapshotIdentifier": "active-database",
+                    "DBInstanceIdentifier": "active",
+                    "SnapshotCreateTime": now - timedelta(days=60),
+                },
+                {"DBSnapshotIdentifier": "creating"},
+            ]
+        },
+    ]
+    paginators = {
+        "describe_db_instances": MagicMock(paginate=MagicMock(return_value=database_pages)),
+        "describe_db_snapshots": MagicMock(paginate=MagicMock(return_value=snapshot_pages)),
+    }
+    client.get_paginator.side_effect = lambda operation: paginators[operation]
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+
+    findings = lambda_function.find_rds_snapshots(REGION)
+
+    assert [finding["id"] for finding in findings] == ["old-orphan"]
+    assert findings[0]["type"] == "rds_snapshot"
+    assert findings[0]["region"] == REGION
+    assert findings[0]["tags"] == {"janitor:keep": "true"}
+    paginators["describe_db_snapshots"].paginate.assert_called_once_with(SnapshotType="manual")
+
+
+@pytest.mark.parametrize("balancer_type", ["application", "network"])
+def test_load_balancer_scanner_skips_registered_targets(monkeypatch, balancer_type):
+    created = datetime.now(UTC) - timedelta(days=40)
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.return_value = [
+        {
+            "LoadBalancers": [
+                {
+                    "LoadBalancerArn": arn,
+                    "LoadBalancerName": arn,
+                    "CreatedTime": created,
+                    "Type": balancer_type,
+                }
+                for arn in ["no-groups", "empty-group", "registered"]
+            ]
+        }
+    ]
+    groups_by_balancer = {
+        "no-groups": {"TargetGroups": []},
+        "empty-group": {"TargetGroups": [{"TargetGroupArn": "empty"}]},
+        "registered": {"TargetGroups": [{"TargetGroupArn": "empty"}, {"TargetGroupArn": "active"}]},
+    }
+
+    def get_target_groups(LoadBalancerArn):
+        return groups_by_balancer[LoadBalancerArn]
+
+    def get_target_health(TargetGroupArn):
+        if TargetGroupArn == "empty":
+            return {"TargetHealthDescriptions": []}
+        assert TargetGroupArn == "active"
+        return {"TargetHealthDescriptions": [{"Target": {"Id": "i-1"}}]}
+
+    client.describe_target_groups.side_effect = get_target_groups
+    client.describe_target_health.side_effect = get_target_health
+    client.describe_tags.return_value = {
+        "TagDescriptions": [{"Tags": [{"Key": "owner", "Value": "team"}]}]
+    }
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+
+    findings = lambda_function.find_load_balancers(REGION)
+
+    # A target in any group means the load balancer is in use.
+    assert [finding["id"] for finding in findings] == ["no-groups", "empty-group"]
+    assert all(finding["type"] == "load_balancer" for finding in findings)
+    assert all(finding["tags"] == {"owner": "team"} for finding in findings)
+    assert all(balancer_type in finding["reason"] for finding in findings)
+    assert client.describe_tags.call_count == 2
+
+
+def test_classic_load_balancer_scanner_skips_registered_instances(monkeypatch):
+    created = datetime.now(UTC) - timedelta(days=40)
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.return_value = [
+        {
+            "LoadBalancerDescriptions": [
+                {"LoadBalancerName": "empty", "CreatedTime": created, "Instances": []},
+                {
+                    "LoadBalancerName": "in-use",
+                    "CreatedTime": created,
+                    "Instances": [{"InstanceId": "i-1"}],
+                },
+            ]
+        }
+    ]
+    client.describe_tags.return_value = {
+        "TagDescriptions": [{"Tags": [{"Key": "janitor:keep", "Value": "true"}]}]
+    }
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+
+    findings = lambda_function.find_classic_load_balancers(REGION)
+
+    assert len(findings) == 1
+    assert findings[0]["id"] == "empty"
+    assert findings[0]["type"] == "classic_lb"
+    assert findings[0]["tags"] == {"janitor:keep": "true"}
+    client.describe_tags.assert_called_once_with(LoadBalancerNames=["empty"])
+
+
+@mock_aws
+def test_free_elastic_ip_is_found():
+    ec2 = boto3.client("ec2")
+    address = ec2.allocate_address(Domain="vpc")
+
+    found = lambda_function.find_elastic_ips(REGION)
+
+    assert len(found) == 1
+    assert found[0]["id"] == address["AllocationId"]
+    assert found[0]["age_days"] is None
+
+
+@mock_aws
+def test_instance_without_owner_tag_is_found(monkeypatch):
+    monkeypatch.setattr(lambda_function, "REQUIRED_TAGS", ["owner"])
+    ec2 = boto3.client("ec2")
+    ec2.run_instances(ImageId=AMI, MinCount=1, MaxCount=1)
+
+    found = lambda_function.find_untagged(REGION)
+
+    assert len(found) == 1
+
+
+@mock_aws
+def test_instance_with_owner_tag_is_not_found(monkeypatch):
+    monkeypatch.setattr(lambda_function, "REQUIRED_TAGS", ["owner"])
+    ec2 = boto3.client("ec2")
+    ec2.run_instances(
+        ImageId=AMI,
+        MinCount=1,
+        MaxCount=1,
+        TagSpecifications=[{"ResourceType": "instance", "Tags": [{"Key": "owner", "Value": "me"}]}],
+    )
+
+    assert lambda_function.find_untagged(REGION) == []
+
+
+@mock_aws
+def test_lambda_reports_and_deletes_nothing(monkeypatch):
+    monkeypatch.setattr(lambda_function, "MIN_AGE_DAYS", 0)
+    monkeypatch.setattr(lambda_function, "SCANNERS", ["ebs_volumes"])
+    monkeypatch.setattr(lambda_function, "REGIONS", [REGION])
+    ec2 = boto3.client("ec2")
+    ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=10)
+
+    summary = lambda_function.lambda_handler({}, None)
+
+    assert summary["findings"] == 1
+    assert summary["to_review"] == 1
+    assert len(ec2.describe_volumes()["Volumes"]) == 1  # still there
+
+
+@pytest.mark.parametrize("setting", [None, "false", "invalid"])
+def test_lambda_skips_empty_report_by_default(monkeypatch, setting, capsys):
+    monkeypatch.setattr(lambda_function, "REGIONS", [])
+    monkeypatch.setattr(lambda_function, "SCANNERS", [])
+    monkeypatch.setenv("SNS_TOPIC_ARN", f"arn:aws:sns:{REGION}:123456789012:reports")
+    monkeypatch.setenv("JANITOR_SLACK_URL", "https://hooks.slack.invalid/example")
+    if setting is None:
+        monkeypatch.delenv("JANITOR_SEND_EMPTY_REPORT", raising=False)
+    else:
+        monkeypatch.setenv("JANITOR_SEND_EMPTY_REPORT", setting)
+
+    def unexpected_delivery(*args, **kwargs):
+        pytest.fail("No report should be sent")
+
+    monkeypatch.setattr(lambda_function.boto3, "client", unexpected_delivery)
+    monkeypatch.setattr(lambda_function, "send_slack_report", unexpected_delivery)
+
+    summary = lambda_function.lambda_handler({}, None)
+
+    assert summary == {"findings": 0, "to_review": 0, "deleted": 0, "errors": 0}
+    assert "summary:" in capsys.readouterr().out
+
+
+def test_lambda_sends_heartbeat_when_enabled(monkeypatch):
+    published = []
+    slack_reports = []
+    webhook_url = "https://hooks.slack.invalid/example"
+
+    class FakeSnsClient:
+        def publish(self, **kwargs):
+            published.append(kwargs)
+
+    monkeypatch.setattr(lambda_function, "REGIONS", [])
+    monkeypatch.setattr(lambda_function, "SCANNERS", [])
+    monkeypatch.setenv("SNS_TOPIC_ARN", f"arn:aws:sns:{REGION}:123456789012:reports")
+    monkeypatch.setenv("JANITOR_SLACK_URL", webhook_url)
+    monkeypatch.setenv("JANITOR_SEND_EMPTY_REPORT", " TRUE ")
+    monkeypatch.setattr(
+        lambda_function.boto3,
+        "client",
+        lambda service, **kwargs: FakeSnsClient(),
+    )
+    monkeypatch.setattr(
+        lambda_function,
+        "send_slack_report",
+        lambda url, findings, summary: slack_reports.append(url),
+    )
+
+    summary = lambda_function.lambda_handler({}, None)
+
+    assert summary["findings"] == 0
+    assert len(published) == 1
+    assert "0 findings" in published[0]["Message"]
+    assert slack_reports == [webhook_url]
+
+
+def test_lambda_sends_report_with_protected_finding(monkeypatch):
+    published = []
+    slack_reports = []
+
+    class FakeSnsClient:
+        def publish(self, **kwargs):
+            published.append(kwargs)
+
+    monkeypatch.setattr(lambda_function, "REGIONS", [REGION])
+    monkeypatch.setattr(lambda_function, "SCANNERS", ["ebs_volumes"])
+    finding = make_finding("a", tags={"janitor:keep": "true"})
+    monkeypatch.setattr(lambda_function, "run_scanner", lambda *args: [finding])
+    monkeypatch.delenv("JANITOR_SEND_EMPTY_REPORT", raising=False)
+    monkeypatch.setenv("SNS_TOPIC_ARN", f"arn:aws:sns:{REGION}:123456789012:reports")
+    monkeypatch.setenv("JANITOR_SLACK_URL", "https://hooks.slack.invalid/example")
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: FakeSnsClient())
+    monkeypatch.setattr(
+        lambda_function, "send_slack_report", lambda *args: slack_reports.append(args)
+    )
+
+    summary = lambda_function.lambda_handler({}, None)
+
+    assert summary["findings"] == 1
+    assert summary["to_review"] == 0
+    assert len(published) == 1
+    assert len(slack_reports) == 1
+
+
+def test_slack_report_posts_to_webhook_url(monkeypatch):
+    webhook_url = "https://hooks.slack.invalid/example"
+    findings = []
+    summary = {"findings": 0, "to_review": 0, "deleted": 0, "errors": 0}
+    requests = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout):
+        requests.append((request, timeout))
+        return FakeResponse()
+
+    monkeypatch.setattr(lambda_function, "urlopen", fake_urlopen)
+
+    lambda_function.send_slack_report(webhook_url, findings, summary)
+
+    request, timeout = requests[0]
+    assert request.full_url == webhook_url
+    assert request.method == "POST"
+    assert request.headers["Content-type"] == "application/json"
+    assert json.loads(request.data)["text"] == lambda_function.make_text(findings, summary)
+    assert timeout == 10
+
+
+def test_slack_http_error_does_not_expose_webhook(monkeypatch):
+    webhook_url = "https://hooks.slack.invalid/private-token"
+
+    def fail_request(*args, **kwargs):
+        raise HTTPError(webhook_url, 500, "failed", {}, None)
+
+    monkeypatch.setattr(lambda_function, "urlopen", fail_request)
+
+    with pytest.raises(RuntimeError, match="HTTP 500") as error:
+        lambda_function.send_slack_report(
+            webhook_url, [], {"findings": 0, "to_review": 0, "deleted": 0, "errors": 0}
+        )
+    assert webhook_url not in str(error.value)
+
+
+def test_sns_failure_does_not_skip_slack_delivery(monkeypatch):
+    slack_reports = []
+
+    class BrokenSnsClient:
+        def publish(self, **kwargs):
+            raise ClientError({"Error": {"Code": "ServiceUnavailable"}}, "Publish")
+
+    monkeypatch.setattr(lambda_function, "REGIONS", [])
+    monkeypatch.setattr(lambda_function, "SCANNERS", [])
+    monkeypatch.setenv("SNS_TOPIC_ARN", f"arn:aws:sns:{REGION}:123456789012:reports")
+    monkeypatch.setenv("JANITOR_SEND_EMPTY_REPORT", "true")
+    webhook_url = "https://hooks.slack.invalid/example"
+    monkeypatch.setenv("JANITOR_SLACK_URL", webhook_url)
+    monkeypatch.setattr(
+        lambda_function.boto3,
+        "client",
+        lambda *args, **kwargs: BrokenSnsClient(),
+    )
+    monkeypatch.setattr(
+        lambda_function,
+        "send_slack_report",
+        lambda url, findings, summary: slack_reports.append(url),
+    )
+
+    with pytest.raises(RuntimeError, match="SNS"):
+        lambda_function.lambda_handler({}, None)
+
+    assert slack_reports == [webhook_url]
+
+
+def test_scanner_failure_is_not_reported_as_success(monkeypatch):
+    monkeypatch.setattr(lambda_function, "REGIONS", [REGION])
+    monkeypatch.setattr(lambda_function, "SCANNERS", ["ebs_volumes"])
+
+    def fail_scanner(name, region):
+        raise RuntimeError("AWS API unavailable")
+
+    monkeypatch.setattr(lambda_function, "run_scanner", fail_scanner)
+
+    with pytest.raises(RuntimeError, match="AWS API unavailable"):
+        lambda_function.lambda_handler({}, None)
