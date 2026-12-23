@@ -6,10 +6,10 @@ from urllib.error import HTTPError
 import boto3
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
-from conftest import AMI, AVAILABILITY_ZONE, REGION
 from moto import mock_aws
 
 import lambda_function
+from conftest import AMI, AVAILABILITY_ZONE, REGION
 
 
 def make_finding(resource_id, age_days=60, tags=None):
