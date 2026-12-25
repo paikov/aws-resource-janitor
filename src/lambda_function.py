@@ -16,6 +16,7 @@ ALL_SCANNERS = [
     "load_balancers",
     "classic_load_balancers",
     "elastic_ips",
+    "security_groups",
     "rds_snapshots",
     "stopped_instances",
     "untagged",
@@ -87,12 +88,20 @@ def make_finding(resource_type, resource_id, region, reason, age_days, tags):
     }
 
 
+def get_pages(client, operation_name, **request_options):
+    # AWS can return large results in separate pages.
+    paginator = client.get_paginator(operation_name)
+    # Pass options such as Filters to the AWS request.
+    pages = paginator.paginate(**request_options)
+    return pages
+
+
 def find_volumes(region):
     # Find EBS volumes that are not attached to an instance.
     ec2 = boto3.client("ec2", region_name=region)
     findings = []
-    pages = ec2.get_paginator("describe_volumes").paginate(
-        Filters=[{"Name": "status", "Values": ["available"]}]
+    pages = get_pages(
+        ec2, "describe_volumes", Filters=[{"Name": "status", "Values": ["available"]}]
     )
     for page in pages:
         for volume in page["Volumes"]:
@@ -115,20 +124,20 @@ def find_snapshots(region):
     ec2 = boto3.client("ec2", region_name=region)
 
     existing_volumes = []
-    for page in ec2.get_paginator("describe_volumes").paginate():
+    for page in get_pages(ec2, "describe_volumes"):
         for volume in page["Volumes"]:
             existing_volumes.append(volume["VolumeId"])
 
     # Keep snapshots that are still used by one of our AMIs.
     used_by_amis = []
-    for page in ec2.get_paginator("describe_images").paginate(Owners=["self"]):
+    for page in get_pages(ec2, "describe_images", Owners=["self"]):
         for image in page["Images"]:
             for mapping in image.get("BlockDeviceMappings", []):
                 if "Ebs" in mapping and "SnapshotId" in mapping["Ebs"]:
                     used_by_amis.append(mapping["Ebs"]["SnapshotId"])
 
     findings = []
-    for page in ec2.get_paginator("describe_snapshots").paginate(OwnerIds=["self"]):
+    for page in get_pages(ec2, "describe_snapshots", OwnerIds=["self"]):
         for snapshot in page["Snapshots"]:
             age_days = age_in_days(snapshot["StartTime"])
             if age_days < SNAPSHOT_MAX_AGE_DAYS:
@@ -158,16 +167,18 @@ def find_load_balancers(region):
     # Find application or network load balancers with no registered targets.
     elb = boto3.client("elbv2", region_name=region)
     findings = []
-    for page in elb.get_paginator("describe_load_balancers").paginate():
+    for page in get_pages(elb, "describe_load_balancers"):
         for load_balancer in page["LoadBalancers"]:
             arn = load_balancer["LoadBalancerArn"]
 
             has_targets = False
-            groups = elb.describe_target_groups(LoadBalancerArn=arn)["TargetGroups"]
-            for group in groups:
-                health = elb.describe_target_health(TargetGroupArn=group["TargetGroupArn"])
-                if health["TargetHealthDescriptions"]:
-                    has_targets = True
+            group_pages = get_pages(elb, "describe_target_groups", LoadBalancerArn=arn)
+            # A target on any page means the load balancer is in use.
+            for group_page in group_pages:
+                for group in group_page["TargetGroups"]:
+                    health = elb.describe_target_health(TargetGroupArn=group["TargetGroupArn"])
+                    if health["TargetHealthDescriptions"]:
+                        has_targets = True
             if has_targets:
                 continue
 
@@ -193,7 +204,7 @@ def find_classic_load_balancers(region):
     # Find classic load balancers that have no instances attached.
     elb = boto3.client("elb", region_name=region)
     findings = []
-    for page in elb.get_paginator("describe_load_balancers").paginate():
+    for page in get_pages(elb, "describe_load_balancers"):
         for load_balancer in page["LoadBalancerDescriptions"]:
             if load_balancer["Instances"]:
                 continue
@@ -233,17 +244,64 @@ def find_elastic_ips(region):
     return findings
 
 
+def find_security_groups(region):
+    # Find non-default groups with no visible network interface or rule references.
+    ec2 = boto3.client("ec2", region_name=region)
+    security_groups = []
+    referenced_group_ids = set()
+
+    pages = get_pages(ec2, "describe_security_groups")
+    for page in pages:
+        for group in page["SecurityGroups"]:
+            security_groups.append(group)
+            inbound_rules = group.get("IpPermissions", [])
+            outbound_rules = group.get("IpPermissionsEgress", [])
+            for rule in inbound_rules + outbound_rules:
+                for referenced_group in rule.get("UserIdGroupPairs", []):
+                    if "GroupId" in referenced_group:
+                        referenced_group_ids.add(referenced_group["GroupId"])
+
+    attached_group_ids = set()
+    pages = get_pages(ec2, "describe_network_interfaces")
+    for page in pages:
+        for interface in page["NetworkInterfaces"]:
+            for group in interface.get("Groups", []):
+                attached_group_ids.add(group["GroupId"])
+
+    findings = []
+    for group in security_groups:
+        group_id = group["GroupId"]
+        if group["GroupName"] == "default":
+            continue
+        if group_id in attached_group_ids or group_id in referenced_group_ids:
+            continue
+        reason = (
+            f"Security group '{group['GroupName']}' has no network interface or rule references"
+        )
+        findings.append(
+            make_finding(
+                "security_group",
+                group_id,
+                region,
+                reason,
+                None,
+                tags_to_dict(group.get("Tags")),
+            )
+        )
+    return findings
+
+
 def find_rds_snapshots(region):
     # Find old manual snapshots whose database has been deleted.
     rds = boto3.client("rds", region_name=region)
 
     existing_databases = []
-    for page in rds.get_paginator("describe_db_instances").paginate():
+    for page in get_pages(rds, "describe_db_instances"):
         for database in page["DBInstances"]:
             existing_databases.append(database["DBInstanceIdentifier"])
 
     findings = []
-    pages = rds.get_paginator("describe_db_snapshots").paginate(SnapshotType="manual")
+    pages = get_pages(rds, "describe_db_snapshots", SnapshotType="manual")
     for page in pages:
         for snapshot in page["DBSnapshots"]:
             if "SnapshotCreateTime" not in snapshot:
@@ -274,8 +332,8 @@ def find_stopped_instances(region):
     # Find instances that have been stopped for a long time.
     ec2 = boto3.client("ec2", region_name=region)
     findings = []
-    pages = ec2.get_paginator("describe_instances").paginate(
-        Filters=[{"Name": "instance-state-name", "Values": ["stopped"]}]
+    pages = get_pages(
+        ec2, "describe_instances", Filters=[{"Name": "instance-state-name", "Values": ["stopped"]}]
     )
     for page in pages:
         for reservation in page["Reservations"]:
@@ -306,8 +364,10 @@ def find_untagged(region):
     # Find running or stopped instances missing one of the required tags.
     ec2 = boto3.client("ec2", region_name=region)
     findings = []
-    pages = ec2.get_paginator("describe_instances").paginate(
-        Filters=[{"Name": "instance-state-name", "Values": ["pending", "running", "stopped"]}]
+    pages = get_pages(
+        ec2,
+        "describe_instances",
+        Filters=[{"Name": "instance-state-name", "Values": ["pending", "running", "stopped"]}],
     )
     for page in pages:
         for reservation in page["Reservations"]:
@@ -343,6 +403,8 @@ def run_scanner(name, region):
         return find_classic_load_balancers(region)
     elif name == "elastic_ips":
         return find_elastic_ips(region)
+    elif name == "security_groups":
+        return find_security_groups(region)
     elif name == "rds_snapshots":
         return find_rds_snapshots(region)
     elif name == "stopped_instances":
