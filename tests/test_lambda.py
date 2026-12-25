@@ -18,6 +18,19 @@ def make_finding(resource_id, age_days=60, tags=None):
     return lambda_function.make_finding("ebs_volume", resource_id, REGION, "test", age_days, tags)
 
 
+def test_get_pages_passes_parameters_and_returns_all_pages():
+    client = MagicMock()
+    pages = [{"Items": ["first"]}, {"Items": ["second"]}]
+    client.get_paginator.return_value.paginate.return_value = pages
+    filters = [{"Name": "status", "Values": ["available"]}]
+
+    result = lambda_function.get_pages(client, "describe_volumes", Filters=filters)
+
+    assert list(result) == pages
+    client.get_paginator.assert_called_once_with("describe_volumes")
+    client.get_paginator.return_value.paginate.assert_called_once_with(Filters=filters)
+
+
 def test_keep_tag_protects():
     findings = [make_finding("a", tags={"janitor:keep": "true"})]
     lambda_function.decide(findings)
@@ -302,7 +315,7 @@ def test_rds_snapshot_scanner_only_finds_old_orphaned_manual_snapshots(monkeypat
 def test_load_balancer_scanner_skips_registered_targets(monkeypatch, balancer_type):
     created = datetime.now(UTC) - timedelta(days=40)
     client = MagicMock()
-    client.get_paginator.return_value.paginate.return_value = [
+    load_balancer_pages = [
         {
             "LoadBalancers": [
                 {
@@ -315,14 +328,31 @@ def test_load_balancer_scanner_skips_registered_targets(monkeypatch, balancer_ty
             ]
         }
     ]
-    groups_by_balancer = {
-        "no-groups": {"TargetGroups": []},
-        "empty-group": {"TargetGroups": [{"TargetGroupArn": "empty"}]},
-        "registered": {"TargetGroups": [{"TargetGroupArn": "empty"}, {"TargetGroupArn": "active"}]},
+    group_pages_by_balancer = {
+        "no-groups": [{"TargetGroups": []}],
+        "empty-group": [{"TargetGroups": [{"TargetGroupArn": "empty"}]}],
+        "registered": [
+            {"TargetGroups": [{"TargetGroupArn": "empty"}]},
+            {"TargetGroups": [{"TargetGroupArn": "active"}]},
+        ],
     }
 
     def get_target_groups(LoadBalancerArn):
-        return groups_by_balancer[LoadBalancerArn]
+        return group_pages_by_balancer[LoadBalancerArn]
+
+    load_balancer_paginator = MagicMock()
+    load_balancer_paginator.paginate.return_value = load_balancer_pages
+    target_group_paginator = MagicMock()
+    target_group_paginator.paginate.side_effect = get_target_groups
+    paginators = {
+        "describe_load_balancers": load_balancer_paginator,
+        "describe_target_groups": target_group_paginator,
+    }
+
+    def get_paginator(operation):
+        return paginators[operation]
+
+    client.get_paginator.side_effect = get_paginator
 
     def get_target_health(TargetGroupArn):
         if TargetGroupArn == "empty":
@@ -330,7 +360,6 @@ def test_load_balancer_scanner_skips_registered_targets(monkeypatch, balancer_ty
         assert TargetGroupArn == "active"
         return {"TargetHealthDescriptions": [{"Target": {"Id": "i-1"}}]}
 
-    client.describe_target_groups.side_effect = get_target_groups
     client.describe_target_health.side_effect = get_target_health
     client.describe_tags.return_value = {
         "TagDescriptions": [{"Tags": [{"Key": "owner", "Value": "team"}]}]
@@ -386,6 +415,90 @@ def test_free_elastic_ip_is_found():
     assert len(found) == 1
     assert found[0]["id"] == address["AllocationId"]
     assert found[0]["age_days"] is None
+
+
+def test_security_group_scanner_checks_all_pages_and_references(monkeypatch):
+    client = MagicMock()
+    group_pages = [
+        {
+            "SecurityGroups": [
+                {
+                    "GroupId": "sg-unused",
+                    "GroupName": "unused",
+                    "Tags": [{"Key": "janitor:keep", "Value": "true"}],
+                },
+                {"GroupId": "sg-default", "GroupName": "default"},
+                {"GroupId": "sg-attached", "GroupName": "attached"},
+                {"GroupId": "sg-ingress", "GroupName": "ingress"},
+                {"GroupId": "sg-egress", "GroupName": "egress"},
+            ]
+        },
+        {
+            "SecurityGroups": [
+                {
+                    "GroupId": "sg-source",
+                    "GroupName": "source",
+                    "IpPermissions": [{"UserIdGroupPairs": [{"GroupId": "sg-ingress"}, {}]}],
+                    "IpPermissionsEgress": [{"UserIdGroupPairs": [{"GroupId": "sg-egress"}]}],
+                }
+            ]
+        },
+    ]
+    interface_pages = [
+        {"NetworkInterfaces": []},
+        {"NetworkInterfaces": [{"Groups": [{"GroupId": "sg-attached"}, {"GroupId": "sg-source"}]}]},
+    ]
+    paginators = {
+        "describe_security_groups": MagicMock(paginate=MagicMock(return_value=group_pages)),
+        "describe_network_interfaces": MagicMock(paginate=MagicMock(return_value=interface_pages)),
+    }
+
+    def get_paginator(operation):
+        return paginators[operation]
+
+    client.get_paginator.side_effect = get_paginator
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+
+    findings = lambda_function.run_scanner("security_groups", REGION)
+
+    assert len(findings) == 1
+    assert findings[0]["id"] == "sg-unused"
+    assert findings[0]["type"] == "security_group"
+    assert findings[0]["region"] == REGION
+    assert findings[0]["age_days"] is None
+    assert findings[0]["tags"] == {"janitor:keep": "true"}
+    lambda_function.decide(findings)
+    assert findings[0]["verdict"] == "protected"
+    for paginator in paginators.values():
+        paginator.paginate.assert_called_once_with()
+
+
+@mock_aws
+def test_security_group_handler_reports_but_never_deletes(monkeypatch):
+    monkeypatch.setattr(lambda_function, "SCANNERS", ["security_groups"])
+    monkeypatch.setattr(lambda_function, "REGIONS", [REGION])
+    monkeypatch.setattr(lambda_function, "DRY_RUN", False)
+    ec2 = boto3.client("ec2")
+    vpc_id = ec2.create_vpc(CidrBlock="10.0.0.0/16")["Vpc"]["VpcId"]
+    group = ec2.create_security_group(GroupName="unused", Description="test", VpcId=vpc_id)
+    group_id = group["GroupId"]
+
+    summary = lambda_function.lambda_handler({}, None)
+
+    assert summary == {"findings": 1, "to_review": 1, "deleted": 0, "errors": 0}
+    assert ec2.describe_security_groups(GroupIds=[group_id])["SecurityGroups"]
+
+
+def test_security_group_scanner_propagates_network_interface_errors(monkeypatch):
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.side_effect = [
+        [{"SecurityGroups": [{"GroupId": "sg-1", "GroupName": "candidate"}]}],
+        ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "Describe"),
+    ]
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+
+    with pytest.raises(ClientError):
+        lambda_function.find_security_groups(REGION)
 
 
 @mock_aws

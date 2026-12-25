@@ -12,7 +12,8 @@ A scheduled Lambda that detects unused AWS resources, and sends a report via ema
   `allowlist_ids`. The tag value is case-insensitive.
 - **Each run has a limit.** It deletes no more than `max_deletions` resources (10 by default),
   starting with the oldest.
-- **Some findings are report-only.** Untagged and stopped instances are reported, never deleted.
+- **Some findings are report-only.** Untagged instances, stopped instances, and security groups are
+  reported, never deleted.
 - **AWS permissions can be a second safeguard.** Give the Lambda role no delete permissions in
   dry-run mode. If deletion is enabled, also add an IAM deny for resources with the keep tag.
 
@@ -26,11 +27,16 @@ A scheduled Lambda that detects unused AWS resources, and sends a report via ema
 | `load_balancers` | ALB/NLB with no registered targets | delete |
 | `classic_load_balancers` | classic load balancer with no instances | delete |
 | `elastic_ips` | Elastic IP not associated with EC2/network interface | release |
+| `security_groups` | non-default group with no network interface or security group rule references | report only |
 | `stopped_instances` | stopped for `stopped_days` (14) or more | report only |
 | `untagged` | instance missing a tag from `required_tags` | report only |
 
 Elastic IPs have no creation date in the AWS API, so the 14-day grace period can't apply to them.
 Releasing an EIP is permanent and the address can't be regained, so use the keep tag on any you rely on.
+
+Security group findings are candidates for review, not proof that a group is unused. The scanner
+does not check launch templates, service configurations, or references outside the groups visible
+to the scan. Security groups have no creation date in the API, so their age is unknown.
 
 ## Report
 
@@ -75,6 +81,8 @@ ec2:DescribeSnapshots
 ec2:DescribeImages
 ec2:DescribeInstances
 ec2:DescribeAddresses
+ec2:DescribeSecurityGroups
+ec2:DescribeNetworkInterfaces
 elasticloadbalancing:DescribeLoadBalancers
 elasticloadbalancing:DescribeTargetGroups
 elasticloadbalancing:DescribeTargetHealth
