@@ -86,6 +86,8 @@ ec2:DescribeNetworkInterfaces
 elasticloadbalancing:DescribeLoadBalancers
 elasticloadbalancing:DescribeTargetGroups
 elasticloadbalancing:DescribeTargetHealth
+elasticloadbalancing:DescribeListeners
+elasticloadbalancing:DescribeRules
 elasticloadbalancing:DescribeTags
 rds:DescribeDBInstances
 rds:DescribeDBSnapshots

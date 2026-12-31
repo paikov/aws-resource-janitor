@@ -163,8 +163,36 @@ def find_snapshots(region):
     return findings
 
 
+def has_non_forward_action(actions):
+    # "forward" sends visitors to targets. Other actions can work without any targets.
+    for action in actions:
+        if action.get("Type") != "forward":
+            return True
+    return False
+
+
+def does_more_than_forward(elb, load_balancer):
+    # Listeners receive the traffic, so check what each one does with it.
+    arn = load_balancer["LoadBalancerArn"]
+    for listener_page in get_pages(elb, "describe_listeners", LoadBalancerArn=arn):
+        for listener in listener_page["Listeners"]:
+            if has_non_forward_action(listener["DefaultActions"]):
+                return True
+
+            # Only application load balancers have extra rules.
+            if load_balancer["Type"] != "application":
+                continue
+
+            listener_arn = listener["ListenerArn"]
+            for rule_page in get_pages(elb, "describe_rules", ListenerArn=listener_arn):
+                for rule in rule_page["Rules"]:
+                    if has_non_forward_action(rule["Actions"]):
+                        return True
+    return False
+
+
 def find_load_balancers(region):
-    # Find application or network load balancers with no registered targets.
+    # Find load balancers with no registered targets or targetless listener actions.
     elb = boto3.client("elbv2", region_name=region)
     findings = []
     for page in get_pages(elb, "describe_load_balancers"):
@@ -180,6 +208,10 @@ def find_load_balancers(region):
                     if health["TargetHealthDescriptions"]:
                         has_targets = True
             if has_targets:
+                continue
+
+            # It may still be in use, for example to redirect visitors.
+            if does_more_than_forward(elb, load_balancer):
                 continue
 
             tag_info = elb.describe_tags(ResourceArns=[arn])["TagDescriptions"][0]

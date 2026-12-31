@@ -18,6 +18,39 @@ def make_finding(resource_id, age_days=60, tags=None):
     return lambda_function.make_finding("ebs_volume", resource_id, REGION, "test", age_days, tags)
 
 
+def make_load_balancer_client(balancer_type, default_actions, rule_actions):
+    # Pretend to be AWS with one old load balancer that has no target groups.
+    load_balancer = {
+        "LoadBalancerArn": "lb",
+        "LoadBalancerName": "lb",
+        "CreatedTime": datetime.now(UTC) - timedelta(days=60),
+        "Type": balancer_type,
+    }
+    listener = {"ListenerArn": "listener", "DefaultActions": default_actions}
+    rule = {"Actions": rule_actions}
+
+    # Each list item is one page. Empty first pages check that later pages are read.
+    pages = {
+        "describe_load_balancers": [{"LoadBalancers": [load_balancer]}],
+        "describe_target_groups": [{"TargetGroups": []}],
+        "describe_listeners": [{"Listeners": []}, {"Listeners": [listener]}],
+        "describe_rules": [{"Rules": []}, {"Rules": [rule]}],
+    }
+    paginators = {}
+    for operation, operation_pages in pages.items():
+        paginator = MagicMock()
+        paginator.paginate.return_value = operation_pages
+        paginators[operation] = paginator
+
+    def get_paginator(operation):
+        return paginators[operation]
+
+    client = MagicMock()
+    client.get_paginator.side_effect = get_paginator
+    client.describe_tags.return_value = {"TagDescriptions": [{"Tags": []}]}
+    return client, paginators
+
+
 def test_get_pages_passes_parameters_and_returns_all_pages():
     client = MagicMock()
     pages = [{"Items": ["first"]}, {"Items": ["second"]}]
@@ -347,6 +380,7 @@ def test_load_balancer_scanner_skips_registered_targets(monkeypatch, balancer_ty
     paginators = {
         "describe_load_balancers": load_balancer_paginator,
         "describe_target_groups": target_group_paginator,
+        "describe_listeners": MagicMock(paginate=MagicMock(return_value=[{"Listeners": []}])),
     }
 
     def get_paginator(operation):
@@ -374,6 +408,60 @@ def test_load_balancer_scanner_skips_registered_targets(monkeypatch, balancer_ty
     assert all(finding["tags"] == {"owner": "team"} for finding in findings)
     assert all(balancer_type in finding["reason"] for finding in findings)
     assert client.describe_tags.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("default_actions", "rule_actions"),
+    [
+        ([{"Type": "redirect"}], []),
+        ([{"Type": "fixed-response"}], []),
+        ([{"Type": "forward"}], [{"Type": "redirect"}]),
+        ([{"Type": "forward"}], [{"Type": "fixed-response"}]),
+        ([{"Type": "authenticate-oidc"}, {"Type": "forward"}], []),
+        ([{"Type": "forward"}], [{}]),
+    ],
+)
+def test_load_balancer_with_targetless_actions_is_not_deleted(
+    monkeypatch, default_actions, rule_actions
+):
+    client, paginators = make_load_balancer_client("application", default_actions, rule_actions)
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(lambda_function, "SCANNERS", ["load_balancers"])
+    monkeypatch.setattr(lambda_function, "REGIONS", [REGION])
+    monkeypatch.setattr(lambda_function, "DRY_RUN", False)
+
+    summary = lambda_function.lambda_handler({}, None)
+
+    assert summary["findings"] == 0
+    assert summary["deleted"] == 0
+    client.delete_load_balancer.assert_not_called()
+    paginators["describe_listeners"].paginate.assert_called_once_with(LoadBalancerArn="lb")
+
+
+@pytest.mark.parametrize("balancer_type", ["application", "network"])
+def test_load_balancer_with_only_forwarding_and_no_targets_is_found(monkeypatch, balancer_type):
+    forward = [{"Type": "forward"}]
+    client, paginators = make_load_balancer_client(balancer_type, forward, forward)
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+
+    findings = lambda_function.find_load_balancers(REGION)
+
+    assert [finding["id"] for finding in findings] == ["lb"]
+    if balancer_type == "network":
+        paginators["describe_rules"].paginate.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["describe_listeners", "describe_rules"])
+def test_load_balancer_listener_lookup_failure_stops_scan(monkeypatch, operation):
+    forward = [{"Type": "forward"}]
+    client, paginators = make_load_balancer_client("application", forward, forward)
+    paginators[operation].paginate.side_effect = ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "Denied"}}, operation
+    )
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+
+    with pytest.raises(ClientError):
+        lambda_function.find_load_balancers(REGION)
 
 
 def test_classic_load_balancer_scanner_skips_registered_instances(monkeypatch):
