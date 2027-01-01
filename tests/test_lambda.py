@@ -12,10 +12,10 @@ import lambda_function
 from conftest import AMI, AVAILABILITY_ZONE, REGION
 
 
-def make_finding(resource_id, age_days=60, tags=None):
+def make_finding(resource_id, age_days=60, tags=None, resource_type="ebs_volume"):
     if tags is None:
         tags = {}
-    return lambda_function.make_finding("ebs_volume", resource_id, REGION, "test", age_days, tags)
+    return lambda_function.make_finding(resource_type, resource_id, REGION, "test", age_days, tags)
 
 
 def make_load_balancer_client(balancer_type, default_actions, rule_actions):
@@ -94,32 +94,35 @@ def test_delete_limit_is_applied(monkeypatch):
     monkeypatch.setattr(lambda_function, "DRY_RUN", False)
     monkeypatch.setattr(lambda_function, "MAX_DELETIONS", 1)
     ec2 = boto3.client("ec2")
-    first = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=10)["VolumeId"]
-    second = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=10)["VolumeId"]
+    first = ec2.allocate_address(Domain="vpc")["AllocationId"]
+    second = ec2.allocate_address(Domain="vpc")["AllocationId"]
     findings = [
-        make_finding(first, age_days=60),
-        make_finding(second, age_days=50),
+        make_finding(first, age_days=60, resource_type="elastic_ip"),
+        make_finding(second, age_days=50, resource_type="elastic_ip"),
     ]
 
     deleted, errors = lambda_function.delete_eligible(findings)
 
     assert deleted == 1
     assert errors == 0
-    remaining = {volume["VolumeId"] for volume in ec2.describe_volumes()["Volumes"]}
+    remaining = {address["AllocationId"] for address in ec2.describe_addresses()["Addresses"]}
     assert len(remaining) == 1
 
 
 @pytest.mark.parametrize(
     "error",
     [
-        ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "DeleteVolume"),
+        ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "ReleaseAddress"),
         EndpointConnectionError(endpoint_url="https://ec2.example.invalid"),
     ],
 )
 def test_delete_failure_is_reported_and_other_findings_continue(monkeypatch, error):
     monkeypatch.setattr(lambda_function, "DRY_RUN", False)
     monkeypatch.setattr(lambda_function, "MAX_DELETIONS", 10)
-    findings = [make_finding("first"), make_finding("second")]
+    findings = [
+        make_finding("first", resource_type="elastic_ip"),
+        make_finding("second", resource_type="elastic_ip"),
+    ]
 
     def delete(finding, region):
         if finding["id"] == "first":
@@ -143,7 +146,7 @@ def test_unexpected_delete_error_is_not_hidden(monkeypatch):
     monkeypatch.setattr(lambda_function, "delete_finding", delete)
 
     with pytest.raises(ValueError, match="unexpected failure"):
-        lambda_function.delete_eligible([make_finding("first")])
+        lambda_function.delete_eligible([make_finding("first", resource_type="elastic_ip")])
 
 
 @mock_aws
@@ -212,6 +215,29 @@ def test_unattached_volume_is_found():
 
     assert len(found) == 1
     assert found[0]["id"] == volume["VolumeId"]
+    assert found[0]["age_days"] is None
+    assert "time since detachment unknown" in found[0]["reason"]
+
+
+@mock_aws
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_unattached_volume_is_reported_but_not_deleted(monkeypatch, dry_run):
+    monkeypatch.setattr(lambda_function, "SCANNERS", ["ebs_volumes"])
+    monkeypatch.setattr(lambda_function, "REGIONS", [REGION])
+    monkeypatch.setattr(lambda_function, "DRY_RUN", dry_run)
+    monkeypatch.setattr(lambda_function, "MIN_AGE_DAYS", 14)
+    ec2 = boto3.client("ec2")
+    volume = ec2.create_volume(AvailabilityZone=AVAILABILITY_ZONE, Size=10)
+
+    summary = lambda_function.lambda_handler({}, None)
+
+    assert summary == {"findings": 1, "to_review": 1, "deleted": 0, "errors": 0}
+    assert ec2.describe_volumes(VolumeIds=[volume["VolumeId"]])["Volumes"]
+
+
+def test_volume_cannot_be_deleted_directly():
+    with pytest.raises(ValueError, match="not deletable: ebs_volume"):
+        lambda_function.delete_finding(make_finding("vol-123"), REGION)
 
 
 @mock_aws
@@ -295,6 +321,84 @@ def test_snapshot_scanner_checks_every_ami_page(monkeypatch):
     assert lambda_function.find_snapshots(REGION) == []
 
 
+def test_ami_scanner_checks_all_pages_and_applies_protection(monkeypatch):
+    client = MagicMock()
+    old_date = (datetime.now(UTC) - timedelta(days=60)).isoformat()
+    new_date = datetime.now(UTC).isoformat()
+    instance_pages = [
+        {"Reservations": []},
+        {"Reservations": [{"Instances": [{"ImageId": "ami-used"}, {}]}]},
+    ]
+    image_pages = [
+        {
+            "Images": [
+                {"ImageId": "ami-used", "CreationDate": old_date},
+                {
+                    "ImageId": "ami-keep",
+                    "CreationDate": old_date,
+                    "Tags": [{"Key": "janitor:keep", "Value": "true"}],
+                },
+            ]
+        },
+        {
+            "Images": [
+                {"ImageId": "ami-new", "CreationDate": new_date},
+                {"ImageId": "ami-old", "CreationDate": old_date},
+            ]
+        },
+    ]
+    paginators = {
+        "describe_instances": MagicMock(paginate=MagicMock(return_value=instance_pages)),
+        "describe_images": MagicMock(paginate=MagicMock(return_value=image_pages)),
+    }
+    client.get_paginator.side_effect = lambda operation: paginators[operation]
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(lambda_function, "MIN_AGE_DAYS", 14)
+    monkeypatch.setattr(lambda_function, "ALLOWLIST_IDS", [])
+
+    findings = lambda_function.run_scanner("amis", REGION)
+    lambda_function.decide(findings)
+    by_id = {finding["id"]: finding for finding in findings}
+
+    assert set(by_id) == {"ami-keep", "ami-new", "ami-old"}
+    assert by_id["ami-keep"]["verdict"] == "protected"
+    assert by_id["ami-new"]["verdict"] == "too_new"
+    assert by_id["ami-old"]["verdict"] == "report"
+    assert by_id["ami-old"]["age_days"] == 60
+    assert by_id["ami-old"]["type"] == "ami"
+    assert by_id["ami-old"]["region"] == REGION
+    paginators["describe_instances"].paginate.assert_called_once_with()
+    paginators["describe_images"].paginate.assert_called_once_with(
+        Owners=["self"], Filters=[{"Name": "state", "Values": ["available"]}]
+    )
+
+
+@mock_aws
+def test_ami_handler_reports_but_never_deregisters(monkeypatch):
+    monkeypatch.setattr(lambda_function, "SCANNERS", ["amis"])
+    monkeypatch.setattr(lambda_function, "REGIONS", [REGION])
+    monkeypatch.setattr(lambda_function, "MIN_AGE_DAYS", 0)
+    monkeypatch.setattr(lambda_function, "DRY_RUN", False)
+    ec2 = boto3.client("ec2")
+    image_id = ec2.register_image(Name="unused-image", Architecture="x86_64")["ImageId"]
+
+    summary = lambda_function.lambda_handler({}, None)
+
+    assert summary == {"findings": 1, "to_review": 1, "deleted": 0, "errors": 0}
+    assert ec2.describe_images(ImageIds=[image_id])["Images"]
+
+
+def test_ami_scanner_propagates_instance_lookup_error(monkeypatch):
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.side_effect = ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "DescribeInstances"
+    )
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+
+    with pytest.raises(ClientError):
+        lambda_function.find_amis(REGION)
+
+
 def test_rds_snapshot_scanner_only_finds_old_orphaned_manual_snapshots(monkeypatch):
     now = datetime.now(UTC)
     monkeypatch.setattr(lambda_function, "SNAPSHOT_MAX_AGE_DAYS", 30)
@@ -342,6 +446,57 @@ def test_rds_snapshot_scanner_only_finds_old_orphaned_manual_snapshots(monkeypat
     assert findings[0]["region"] == REGION
     assert findings[0]["tags"] == {"janitor:keep": "true"}
     paginators["describe_db_snapshots"].paginate.assert_called_once_with(SnapshotType="manual")
+
+
+@pytest.mark.parametrize(
+    ("setting", "dry_run", "expected_deleted"),
+    [
+        (None, False, 0),
+        ("false", False, 0),
+        ("yes", False, 0),
+        ("true", True, 0),
+        (" TRUE ", False, 1),
+    ],
+)
+def test_rds_snapshot_deletion_requires_explicit_opt_in(
+    monkeypatch, setting, dry_run, expected_deleted
+):
+    if setting is None:
+        monkeypatch.delenv("JANITOR_DELETE_RDS_SNAPSHOTS", raising=False)
+    else:
+        monkeypatch.setenv("JANITOR_DELETE_RDS_SNAPSHOTS", setting)
+    monkeypatch.setattr(lambda_function, "DRY_RUN", dry_run)
+    monkeypatch.setattr(lambda_function, "MAX_DELETIONS", 10)
+    monkeypatch.setattr(lambda_function, "MIN_AGE_DAYS", 14)
+    monkeypatch.setattr(lambda_function, "ALLOWLIST_IDS", [])
+    client = MagicMock()
+    monkeypatch.setattr(lambda_function.boto3, "client", lambda *args, **kwargs: client)
+    findings = [
+        make_finding("old", age_days=100, resource_type="rds_snapshot"),
+        make_finding(
+            "protected", age_days=100, tags={"janitor:keep": "true"}, resource_type="rds_snapshot"
+        ),
+        make_finding("recent", age_days=1, resource_type="rds_snapshot"),
+    ]
+    lambda_function.decide(findings)
+
+    deleted, errors = lambda_function.delete_eligible(findings)
+
+    assert (deleted, errors) == (expected_deleted, 0)
+    if expected_deleted:
+        client.delete_db_snapshot.assert_called_once_with(DBSnapshotIdentifier="old")
+    else:
+        client.delete_db_snapshot.assert_not_called()
+        assert findings[0]["verdict"] == "report"
+    assert findings[1]["verdict"] == "protected"
+    assert findings[2]["verdict"] == "too_new"
+
+
+def test_rds_snapshot_cannot_be_deleted_directly_without_opt_in(monkeypatch):
+    monkeypatch.delenv("JANITOR_DELETE_RDS_SNAPSHOTS", raising=False)
+
+    with pytest.raises(ValueError, match="RDS snapshot deletion is not enabled"):
+        lambda_function.delete_finding(make_finding("backup", resource_type="rds_snapshot"), REGION)
 
 
 @pytest.mark.parametrize("balancer_type", ["application", "network"])
