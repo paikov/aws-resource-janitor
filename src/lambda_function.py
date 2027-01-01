@@ -13,6 +13,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 ALL_SCANNERS = [
     "ebs_volumes",
     "ebs_snapshots",
+    "amis",
     "load_balancers",
     "classic_load_balancers",
     "elastic_ips",
@@ -164,6 +165,41 @@ def find_snapshots(region):
                     reason,
                     age_days,
                     tags_to_dict(snapshot.get("Tags")),
+                )
+            )
+    return findings
+
+
+def find_amis(region):
+    # Find owned AMIs that no visible instance was launched from.
+    ec2 = boto3.client("ec2", region_name=region)
+    instance_image_ids = set()
+    for page in get_pages(ec2, "describe_instances"):
+        for reservation in page["Reservations"]:
+            for instance in reservation["Instances"]:
+                if "ImageId" in instance:
+                    instance_image_ids.add(instance["ImageId"])
+
+    findings = []
+    pages = get_pages(
+        ec2,
+        "describe_images",
+        Owners=["self"],
+        Filters=[{"Name": "state", "Values": ["available"]}],
+    )
+    for page in pages:
+        for image in page["Images"]:
+            if image["ImageId"] in instance_image_ids:
+                continue
+            created = datetime.fromisoformat(image["CreationDate"])
+            findings.append(
+                make_finding(
+                    "ami",
+                    image["ImageId"],
+                    region,
+                    "No visible EC2 instance was launched from this AMI",
+                    age_in_days(created),
+                    tags_to_dict(image.get("Tags")),
                 )
             )
     return findings
@@ -435,6 +471,8 @@ def run_scanner(name, region):
         return find_volumes(region)
     elif name == "ebs_snapshots":
         return find_snapshots(region)
+    elif name == "amis":
+        return find_amis(region)
     elif name == "load_balancers":
         return find_load_balancers(region)
     elif name == "classic_load_balancers":

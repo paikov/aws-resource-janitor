@@ -12,7 +12,7 @@ A scheduled Lambda that detects unused AWS resources, and sends a report via ema
   `allowlist_ids`. The tag value is case-insensitive.
 - **Each run has a limit.** It deletes no more than `max_deletions` resources (10 by default),
   starting with the oldest.
-- **Some findings are report-only.** Untagged instances, EBS volumes, stopped instances, and security
+- **Some findings are report-only.** Untagged instances, EBS volumes, AMIs, stopped instances, and security
   groups are reported, never deleted.
 - **RDS snapshot deletion requires an extra opt-in.** Orphaned manual snapshots are report-only
   unless `JANITOR_DELETE_RDS_SNAPSHOTS=true`.
@@ -30,6 +30,7 @@ A scheduled Lambda that detects unused AWS resources, and sends a report via ema
 | `classic_load_balancers` | classic load balancer with no instances | delete |
 | `elastic_ips` | Elastic IP not associated with EC2/network interface | release |
 | `security_groups` | non-default group with no network interface or security group rule references | report only |
+| `amis` | available owned AMI not used to launch any visible EC2 instance | report only |
 | `stopped_instances` | stopped for `stopped_days` (14) or more | report only |
 | `untagged` | instance missing a tag from `required_tags` | report only |
 
