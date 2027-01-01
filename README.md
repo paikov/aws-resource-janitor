@@ -12,8 +12,10 @@ A scheduled Lambda that detects unused AWS resources, and sends a report via ema
   `allowlist_ids`. The tag value is case-insensitive.
 - **Each run has a limit.** It deletes no more than `max_deletions` resources (10 by default),
   starting with the oldest.
-- **Some findings are report-only.** Untagged instances, stopped instances, and security groups are
-  reported, never deleted.
+- **Some findings are report-only.** Untagged instances, EBS volumes, stopped instances, and security
+  groups are reported, never deleted.
+- **RDS snapshot deletion requires an extra opt-in.** Orphaned manual snapshots are report-only
+  unless `JANITOR_DELETE_RDS_SNAPSHOTS=true`.
 - **AWS permissions can be a second safeguard.** Give the Lambda role no delete permissions in
   dry-run mode. If deletion is enabled, also add an IAM deny for resources with the keep tag.
 
@@ -21,10 +23,10 @@ A scheduled Lambda that detects unused AWS resources, and sends a report via ema
 
 | Scanner | Matches | Action |
 |---|---|---|
-| `ebs_volumes` | volume in `available` state | delete |
+| `ebs_volumes` | volume in `available` state | report only |
 | `ebs_snapshots` | older than `snapshot_max_age_days`, source volume gone, not used by an AMI | delete |
-| `rds_snapshots` | manual snapshot older than `snapshot_max_age_days` whose database is gone | delete |
-| `load_balancers` | ALB/NLB with no registered targets | delete |
+| `rds_snapshots` | manual snapshot older than `snapshot_max_age_days` whose database is gone | report only by default |
+| `load_balancers` | ALB/NLB with no registered targets or non-forward listener actions | delete |
 | `classic_load_balancers` | classic load balancer with no instances | delete |
 | `elastic_ips` | Elastic IP not associated with EC2/network interface | release |
 | `security_groups` | non-default group with no network interface or security group rule references | report only |
@@ -34,9 +36,21 @@ A scheduled Lambda that detects unused AWS resources, and sends a report via ema
 Elastic IPs have no creation date in the AWS API, so the 14-day grace period can't apply to them.
 Releasing an EIP is permanent and the address can't be regained, so use the keep tag on any you rely on.
 
+EBS volumes are report-only because their creation date does not indicate how long they have been
+unattached. Their reports show an unknown age because the time since detachment is unknown.
+EBS snapshots remain eligible for deletion under the snapshot scanner's rules.
+
+An orphaned manual RDS snapshot may be the only remaining backup of a deleted database. Review it
+before enabling deletion. Deletion requires `JANITOR_DELETE_RDS_SNAPSHOTS=true` as well as
+`JANITOR_DRY_RUN=false` and the appropriate IAM permission; age, keep tags, allowlists, and the
+per-run deletion limit still apply.
+
 Security group findings are candidates for review, not proof that a group is unused. The scanner
 does not check launch templates, service configurations, or references outside the groups visible
 to the scan. Security groups have no creation date in the API, so their age is unknown.
+
+It reports only available images owned by the account and never deregisters them or deletes
+their snapshots. The minimum age and keep-tag/allowlist rules still apply to findings.
 
 ## Report
 
@@ -46,9 +60,9 @@ Email and Slack use the same plain-text report. Here is an example format:
 aws-resource-janitor report (dry run, nothing was deleted)
 
 report     ebs_volume         vol-0a1b2c3d4e5f67890
-           Unattached 500 GiB gp3 volume (212 days old)
+           Unattached 500 GB gp3 volume (time since detachment unknown) (age unknown)
 protected  ebs_volume         vol-0prod1234567890ab
-           Unattached 1000 GiB gp3 volume (400 days old)
+           Unattached 1000 GB gp3 volume (time since detachment unknown) (age unknown)
 too_new    load_balancer      arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/staging-tmp/50dc6c495c0c9188
            application load balancer 'staging-tmp' has no registered targets (3 days old)
 report     untagged_instance  i-0123456789abcdef0
@@ -108,6 +122,7 @@ Set these Lambda environment variables as strings.
 | `JANITOR_ALLOWLIST_IDS` | Resource IDs that should never be deleted; a trailing `*` matches a prefix | Empty |
 | `JANITOR_REQUIRED_TAGS` | Tags expected on EC2 instances | `owner` |
 | `JANITOR_DRY_RUN` | Report only, unless set to `false` | `true` |
+| `JANITOR_DELETE_RDS_SNAPSHOTS` | Allow eligible orphaned RDS snapshot deletion when dry run is off | `false` |
 | `JANITOR_SEND_EMPTY_REPORT` | Send reports even when there are no findings; set to `true` to enable | `false` |
 | `SNS_TOPIC_ARN` | SNS topic for reports | Empty |
 | `JANITOR_SLACK_URL` | Slack Incoming Webhook URL | Empty |
@@ -132,10 +147,10 @@ encrypted at rest by Lambda.
 
 Review dry-run reports first. To allow deletion, grant the Lambda role only the actions and
 resource ARNs needed for the scanners you use, then set `JANITOR_DRY_RUN=false`:
+RDS snapshot deletion also requires the separate opt-in described above.
 
 | IAM action | Resource ARN pattern (replace `ACCOUNT_ID`) |
 |---|---|
-| `ec2:DeleteVolume` | `arn:aws:ec2:*:ACCOUNT_ID:volume/*` |
 | `ec2:DeleteSnapshot` | `arn:aws:ec2:*:ACCOUNT_ID:snapshot/*` |
 | `ec2:ReleaseAddress` | `arn:aws:ec2:*:ACCOUNT_ID:elastic-ip/*` |
 | `elasticloadbalancing:DeleteLoadBalancer` | `arn:aws:elasticloadbalancing:*:ACCOUNT_ID:loadbalancer/*` |
@@ -148,7 +163,6 @@ explicit deny to the role's IAM policy as an additional protection for the keep 
 {
   "Effect": "Deny",
   "Action": [
-    "ec2:DeleteVolume",
     "ec2:DeleteSnapshot",
     "ec2:ReleaseAddress",
     "elasticloadbalancing:DeleteLoadBalancer",

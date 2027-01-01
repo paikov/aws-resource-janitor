@@ -37,6 +37,10 @@ def dry_run_enabled(value):
     return value.strip().lower() != "false"
 
 
+def rds_snapshot_deletion_enabled():
+    return os.environ.get("JANITOR_DELETE_RDS_SNAPSHOTS", "false").strip().lower() == "true"
+
+
 REGIONS = split(os.environ.get("JANITOR_REGIONS", os.environ.get("AWS_REGION", "us-east-1")))
 SCANNERS = split(os.environ.get("JANITOR_SCANNERS", ",".join(ALL_SCANNERS)))
 MIN_AGE_DAYS = int(os.environ.get("JANITOR_MIN_AGE_DAYS", "14"))
@@ -49,7 +53,6 @@ REQUIRED_TAGS = split(os.environ.get("JANITOR_REQUIRED_TAGS", "owner"))
 KEEP_TAG = "janitor:keep"
 
 DELETABLE_TYPES = {
-    "ebs_volume",
     "ebs_snapshot",
     "load_balancer",
     "classic_lb",
@@ -105,14 +108,17 @@ def find_volumes(region):
     )
     for page in pages:
         for volume in page["Volumes"]:
-            reason = f"Unattached {volume['Size']} GB {volume['VolumeType']} volume"
+            reason = (
+                f"Unattached {volume['Size']} GB {volume['VolumeType']} volume "
+                "(time since detachment unknown)"
+            )
             findings.append(
                 make_finding(
                     "ebs_volume",
                     volume["VolumeId"],
                     region,
                     reason,
-                    age_in_days(volume["CreateTime"]),
+                    None,
                     tags_to_dict(volume.get("Tags")),
                 )
             )
@@ -517,8 +523,10 @@ def make_text(findings, summary):
 
 def delete_finding(finding, region):
     # Delete one finding using the AWS service that owns the resource.
+    if finding["type"] == "rds_snapshot" and not rds_snapshot_deletion_enabled():
+        raise ValueError("RDS snapshot deletion is not enabled")
     client = None
-    if finding["type"] in ("ebs_volume", "ebs_snapshot", "elastic_ip"):
+    if finding["type"] in ("ebs_snapshot", "elastic_ip"):
         client = boto3.client("ec2", region_name=region)
     elif finding["type"] in ("load_balancer", "classic_lb"):
         client = boto3.client(
@@ -527,9 +535,7 @@ def delete_finding(finding, region):
     elif finding["type"] == "rds_snapshot":
         client = boto3.client("rds", region_name=region)
 
-    if finding["type"] == "ebs_volume":
-        client.delete_volume(VolumeId=finding["id"])
-    elif finding["type"] == "ebs_snapshot":
+    if finding["type"] == "ebs_snapshot":
         client.delete_snapshot(SnapshotId=finding["id"])
     elif finding["type"] == "elastic_ip":
         client.release_address(AllocationId=finding["id"])
@@ -554,6 +560,8 @@ def delete_eligible(findings):
         if deleted >= MAX_DELETIONS:
             break
         if finding["verdict"] != "report" or finding["type"] not in DELETABLE_TYPES:
+            continue
+        if finding["type"] == "rds_snapshot" and not rds_snapshot_deletion_enabled():
             continue
         try:
             delete_finding(finding, finding["region"])
